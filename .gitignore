@@ -3,3 +3,4 @@
 *.tfstate.*
 crash.log
 .env
+modules/**/.terraform.lock.hcl
