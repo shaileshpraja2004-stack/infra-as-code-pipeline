@@ -1,0 +1,130 @@
+name: CI/CD Pipeline
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      break_health:
+        description: "Deploy a deliberately unhealthy build to staging to test automatic rollback"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  AWS_REGION: ap-south-1
+  PROJECT: iac-pipeline
+
+jobs:
+  lint:
+    name: Lint (fmt, validate, tflint)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+      - name: terraform fmt
+        run: terraform fmt -recursive -check
+      - name: terraform validate
+        working-directory: envs
+        run: |
+          terraform init -backend=false
+          terraform validate
+      - uses: terraform-linters/setup-tflint@v4
+      - name: tflint
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          tflint --init --config "$GITHUB_WORKSPACE/.tflint.hcl"
+          tflint --recursive --config "$GITHUB_WORKSPACE/.tflint.hcl" --minimum-failure-severity=error
+
+  test:
+    name: Unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run tests
+        working-directory: app
+        run: python test_app.py
+
+  build:
+    name: Build and push image to ECR
+    needs: [lint, test]
+    runs-on: ubuntu-latest
+    outputs:
+      registry: ${{ steps.ecr.outputs.registry }}
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+      - id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+      - id: meta
+        run: echo "tag=${GITHUB_SHA::8}" >> "$GITHUB_OUTPUT"
+      - name: Build and push
+        env:
+          IMAGE: ${{ steps.ecr.outputs.registry }}/${{ env.PROJECT }}-staging:${{ steps.meta.outputs.tag }}
+          FAIL: ${{ inputs.break_health && '1' || '0' }}
+        run: |
+          docker build --build-arg APP_VERSION="${{ steps.meta.outputs.tag }}" --build-arg FAIL_HEALTH="$FAIL" -t "$IMAGE" app
+          docker push "$IMAGE"
+
+  deploy-staging:
+    name: Deploy to staging
+    needs: build
+    runs-on: ubuntu-latest
+    environment: staging
+    concurrency: staging
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Deploy (auto-rollback if unhealthy within 5 minutes)
+        env:
+          IMAGE: ${{ needs.build.outputs.registry }}/${{ env.PROJECT }}-staging:${{ needs.build.outputs.tag }}
+        run: |
+          ALB=$(aws elbv2 describe-load-balancers --names "$PROJECT-staging-alb" --query 'LoadBalancers[0].DNSName' --output text)
+          bash scripts/deploy.sh "$PROJECT-staging-cluster" "$PROJECT-staging-service" "$IMAGE" "http://$ALB" 300
+
+  deploy-production:
+    name: Deploy to production (manual approval)
+    needs: [build, deploy-staging]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production
+    concurrency: production
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+      - uses: aws-actions/amazon-ecr-login@v2
+      - name: Promote the same image from staging ECR to prod ECR
+        env:
+          SRC: ${{ needs.build.outputs.registry }}/${{ env.PROJECT }}-staging:${{ needs.build.outputs.tag }}
+          DST: ${{ needs.build.outputs.registry }}/${{ env.PROJECT }}-prod:${{ needs.build.outputs.tag }}
+        run: |
+          docker pull "$SRC"
+          docker tag "$SRC" "$DST"
+          docker push "$DST"
+      - name: Deploy (auto-rollback if unhealthy within 5 minutes)
+        env:
+          IMAGE: ${{ needs.build.outputs.registry }}/${{ env.PROJECT }}-prod:${{ needs.build.outputs.tag }}
+        run: |
+          ALB=$(aws elbv2 describe-load-balancers --names "$PROJECT-prod-alb" --query 'LoadBalancers[0].DNSName' --output text)
+          bash scripts/deploy.sh "$PROJECT-prod-cluster" "$PROJECT-prod-service" "$IMAGE" "http://$ALB" 300
