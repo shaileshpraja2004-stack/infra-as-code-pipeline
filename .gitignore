@@ -4,3 +4,5 @@
 crash.log
 .env
 modules/**/.terraform.lock.hcl
+__pycache__/
+*.pyc
